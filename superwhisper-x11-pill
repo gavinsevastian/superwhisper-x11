@@ -1,0 +1,413 @@
+#!/usr/bin/python3
+"""On-screen recording pill for Superwhisper on X11 (Linux Mint Cinnamon).
+
+Superwhisper's own pill needs a Wayland compositor (gtk4-layer-shell), so on
+X11 it never appears. superwhisper-x11-toggle starts this when a dictation
+starts. It fades in at the bottom right of the screen the mouse is on, just
+above the panel: a softly breathing dot and the time while listening, then a
+small spinner while transcribing, and it fades out when Superwhisper is idle
+again. It never takes keyboard focus and clicks pass through it, so the text
+still pastes into your window.
+
+It takes the opposite of what is behind it (light on dark, dark on light),
+checks again twice a second, and blends smoothly from one look to the other.
+To do that it reads a few screen pixels next to itself; nothing is saved.
+
+Superwhisper's own setting is respected: Recording indicator Off means no pill.
+Errors go to ~/.cache/superwhisper-x11-pill.log.
+"""
+import fcntl
+import json
+import math
+import os
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+import cairo
+import gi
+gi.require_version('Gtk', '3.0')
+gi.require_version('Gdk', '3.0')
+gi.require_version('GdkPixbuf', '2.0')
+from gi.repository import Gdk, GdkPixbuf, GLib, Gtk
+
+SW = os.environ.get('SUPERWHISPER_CLI') or shutil.which('superwhisper') or str(Path.home() / '.local/bin/superwhisper')
+RUNTIME = Path(os.environ.get('XDG_RUNTIME_DIR') or '/tmp')
+POLL_MS = 500
+FRAME_MS = 50           # animation frame (20 per second)
+CHECK_MS = 500          # how often the background behind the pill is checked again
+BREATH_SECONDS = 2.0    # one slow pulse of the dot
+FADE_SECONDS = 0.18     # appearing and disappearing
+BLEND_SECONDS = 0.3     # from the dark look to the light one, or back
+EDGE = 6                # pixels from the screen edge and the panel, plus the shadow room in CSS
+START_GRACE = 3         # seconds to wait for a dictation to show up
+BUSY_LIMIT = 30         # seconds of "Transcribing" before the pill gives up
+MESSAGE_SECONDS = 2.5   # how long "Try again" stays up when a dictation fails
+# Phases in which the dictation is over without text.
+STOPPED = {'failed': 'Try again', 'models_missing': 'Not ready'}
+# The pill takes the opposite of what is behind it. Between these two brightness
+# levels (0 black, 1 white) it keeps its current look, so it doesn't flicker.
+GO_LIGHT_BELOW = 0.40
+GO_DARK_ABOVE = 0.60
+DOT = {'dark': (0.95, 0.55, 0.51), 'light': (0.88, 0.38, 0.34)}  # soft coral, a touch deeper on light
+
+CSS = b'''
+.sw-pill {
+    margin: 10px;
+    border-radius: 999px;
+    padding: 6px 14px 6px 12px;
+}
+.sw-pill label { font-size: 12px; font-weight: 500; }
+.sw-pill label.sw-time { font-weight: normal; }
+
+/* Dark look, for light backgrounds. */
+.sw-pill.sw-dark {
+    background-color: rgba(30, 30, 34, 0.90);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    box-shadow: 0 3px 10px rgba(0, 0, 0, 0.30);
+}
+.sw-pill.sw-dark label { color: rgba(240, 240, 242, 0.92); }
+.sw-pill.sw-dark label.sw-time { color: rgba(240, 240, 242, 0.55); }
+.sw-pill.sw-dark spinner { color: rgba(240, 240, 242, 0.75); }
+
+/* Light look, for dark backgrounds. */
+.sw-pill.sw-light {
+    background-color: rgba(248, 248, 249, 0.96);
+    border: 1px solid rgba(0, 0, 0, 0.06);
+    box-shadow: 0 3px 12px rgba(0, 0, 0, 0.45);
+}
+.sw-pill.sw-light label { color: rgba(24, 24, 27, 0.88); }
+.sw-pill.sw-light label.sw-time { color: rgba(24, 24, 27, 0.50); }
+.sw-pill.sw-light spinner { color: rgba(24, 24, 27, 0.60); }
+'''
+
+
+def status():
+    try:
+        out = subprocess.run([SW, 'status'], capture_output=True, text=True, timeout=2)
+        return json.loads(out.stdout)
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        return None
+
+
+def indicator_enabled():
+    """Superwhisper's own Recording indicator setting: Off means no pill."""
+    try:
+        out = subprocess.run([SW, 'audio', 'show'], capture_output=True, text=True, timeout=5)
+        return json.loads(out.stdout)['config'].get('showRecordingIndicator', True) is not False
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError, KeyError, TypeError):
+        return True
+
+
+def install_css():
+    provider = Gtk.CssProvider()
+    provider.load_from_data(CSS)
+    Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), provider,
+                                             Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+
+def brightness(x, y, width, height):
+    """Average brightness (0 dark to 1 light) of a screen rectangle, or None."""
+    root = Gdk.get_default_root_window()
+    x, y = max(0, x), max(0, y)
+    width, height = min(width, root.get_width() - x), min(height, root.get_height() - y)
+    if width < 4 or height < 4:
+        return None
+    shot = Gdk.pixbuf_get_from_window(root, x, y, width, height)
+    if shot is None:
+        return None
+    shot = shot.scale_simple(max(1, width // 4), max(1, height // 4), GdkPixbuf.InterpType.BILINEAR)
+    pixels, step, stride = shot.get_pixels(), shot.get_n_channels(), shot.get_rowstride()
+    total = count = 0
+    for row in range(shot.get_height()):
+        for col in range(shot.get_width()):
+            i = row * stride + col * step
+            total += 0.2126 * pixels[i] + 0.7152 * pixels[i + 1] + 0.0722 * pixels[i + 2]
+            count += 1
+    return total / count / 255 if count else None
+
+
+def theme_default():
+    """Before anything has been measured: the opposite of the desktop theme."""
+    name = (Gtk.Settings.get_default().get_property('gtk-theme-name') or '').lower()
+    return 'light' if 'dark' in name else 'dark'
+
+
+def ease(t):
+    """Slow at both ends, for a gentle blend (0..1 to 0..1)."""
+    return t * t * (3 - 2 * t)
+
+
+class PillFace(Gtk.Box):
+    """One look of the pill, dark or light: a dot (or spinner), what is happening, and the time."""
+
+    def __init__(self, theme):
+        super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=9)
+        context = self.get_style_context()
+        context.add_class('sw-pill')
+        context.add_class(f'sw-{theme}')
+        self.color = DOT[theme]
+        self.level = 1.0
+        self.dot = Gtk.DrawingArea()
+        self.dot.set_size_request(16, 16)  # the spinner's size, so the pill doesn't change width
+        self.dot.set_valign(Gtk.Align.CENTER)
+        self.dot.connect('draw', self.draw_dot)
+        self.spinner = Gtk.Spinner()
+        self.spinner.set_size_request(16, 16)
+        self.spinner.set_valign(Gtk.Align.CENTER)
+        self.spinner.set_no_show_all(True)
+        self.label = Gtk.Label(label='Listening')
+        self.label.set_width_chars(12)  # room for "Transcribing", so the pill keeps one size
+        self.label.set_xalign(0)
+        self.time = Gtk.Label(label='0:00')
+        self.time.get_style_context().add_class('sw-time')
+        self.time.set_width_chars(5)
+        self.time.set_xalign(1)
+        for child in (self.dot, self.spinner, self.label, self.time):
+            self.pack_start(child, False, False, 0)
+
+    def draw_dot(self, widget, cr):
+        width, height = widget.get_allocated_width(), widget.get_allocated_height()
+        cr.set_source_rgba(*self.color, 0.18 * self.level)  # soft halo
+        cr.arc(width / 2, height / 2, 5, 0, 2 * math.pi)
+        cr.fill()
+        cr.set_source_rgba(*self.color, 0.45 + 0.55 * self.level)
+        cr.arc(width / 2, height / 2, 3.1, 0, 2 * math.pi)
+        cr.fill()
+
+    def breathe(self, level):
+        self.level = level
+        self.dot.queue_draw()
+
+    def show_listening(self, seconds):
+        if self.spinner.get_visible():
+            self.spinner.stop()
+            self.spinner.hide()
+            self.dot.show()
+        self.label.set_text('Listening')
+        self.time.set_text(f'{int(seconds) // 60}:{int(seconds) % 60:02d}')
+
+    def show_busy(self):
+        if not self.spinner.get_visible():
+            self.dot.hide()
+            self.spinner.show()
+            self.spinner.start()
+        self.label.set_text('Transcribing')
+        self.time.set_text('')
+
+    def show_message(self, text):
+        if self.spinner.get_visible():
+            self.spinner.stop()
+            self.spinner.hide()
+            self.dot.show()
+        self.label.set_text(text)
+        self.time.set_text('')
+
+
+class PillContent(Gtk.Overlay):
+    """Both looks stacked: the light one fades in over the dark one, or out again."""
+
+    def __init__(self, theme):
+        super().__init__()
+        self.dark, self.light = PillFace('dark'), PillFace('light')
+        self.add(self.dark)
+        self.add_overlay(self.light)
+        self.mix = self.goal = 1.0 if theme == 'light' else 0.0
+        self.light.set_opacity(self.mix)
+
+    @property
+    def faces(self):
+        return self.dark, self.light
+
+    def set_theme(self, theme, instantly=False):
+        self.goal = 1.0 if theme == 'light' else 0.0
+        if instantly:
+            self.mix = self.goal
+            self.light.set_opacity(self.mix)
+
+    def step(self, seconds):
+        """Move the blend toward its goal; called every animation frame."""
+        if self.mix == self.goal:
+            return
+        delta = seconds / BLEND_SECONDS
+        self.mix = min(self.goal, self.mix + delta) if self.goal > self.mix else max(self.goal, self.mix - delta)
+        self.light.set_opacity(ease(self.mix))
+
+    def breathe(self, level):
+        for face in self.faces:
+            face.breathe(level)
+
+    def show_listening(self, seconds):
+        for face in self.faces:
+            face.show_listening(seconds)
+
+    def show_busy(self):
+        for face in self.faces:
+            face.show_busy()
+
+    def show_message(self, text):
+        for face in self.faces:
+            face.show_message(text)
+
+
+class Pill(Gtk.Window):
+    def __init__(self):
+        # A popup window is never focused and stays above ordinary windows.
+        super().__init__(type=Gtk.WindowType.POPUP)
+        visual = self.get_screen().get_rgba_visual()
+        if visual is not None:
+            self.set_visual(visual)
+        self.set_app_paintable(True)
+        self.connect('draw', self.clear)
+        self.content = PillContent(theme_default())
+        self.content.set_opacity(0)
+        self.add(self.content)
+        self.started = self.last_frame = time.monotonic()
+        self.seen_active = False
+        self.session = None        # the dictation this pill is showing
+        self.message_until = None  # set while "Try again" is up
+        self.busy_since = None
+        self.failures = 0
+        self.fade = (0.0, 1.0, time.monotonic())  # from, to, when it started
+        self.closing = False
+        self.area = self.workarea()
+        self.target = None
+        self.measured = False
+        self.connect('size-allocate', self.place)
+        self.show_all()
+        self.pass_clicks_through()
+        GLib.idle_add(lambda: self.poll() and False)
+        GLib.timeout_add(POLL_MS, self.poll)
+        GLib.timeout_add(FRAME_MS, self.frame)
+        GLib.timeout_add(CHECK_MS, self.recheck)
+
+    @staticmethod
+    def clear(_widget, cr):
+        cr.set_source_rgba(0, 0, 0, 0)
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        cr.paint()
+        cr.set_operator(cairo.OPERATOR_OVER)
+        return False
+
+    @staticmethod
+    def workarea():
+        """The screen the mouse is on, less the panel."""
+        display = Gdk.Display.get_default()
+        try:
+            _screen, x, y = display.get_default_seat().get_pointer().get_position()
+            monitor = display.get_monitor_at_point(x, y)
+        except (AttributeError, TypeError):
+            monitor = display.get_primary_monitor() or display.get_monitor(0)
+        return monitor.get_workarea()
+
+    def place(self, _window, allocation):
+        """Bottom right, just above the panel, from the pill's real size (known only once allocated)."""
+        area = self.area
+        target = (area.x + area.width - allocation.width - EDGE, area.y + area.height - allocation.height - EDGE)
+        if not self.measured:
+            # Not on screen yet, so this measures what will be behind the pill.
+            self.measured = True
+            self.follow(brightness(*target, allocation.width, allocation.height), first=True)
+        if target != self.target:
+            self.target = target
+            self.move(*target)
+
+    def follow(self, level, first=False):
+        """Take the opposite of the background's brightness."""
+        if level is None:
+            return
+        if first:
+            self.content.set_theme('light' if level < 0.5 else 'dark', instantly=True)
+        elif level < GO_LIGHT_BELOW:
+            self.content.set_theme('light')
+        elif level > GO_DARK_ABOVE:
+            self.content.set_theme('dark')
+
+    def recheck(self):
+        """The pill now covers its own spot, so measure the strip just above it."""
+        if self.closing:
+            return False
+        if self.target:
+            width = self.get_allocated_width()
+            self.follow(brightness(self.target[0] + 10, self.target[1] - 24, width - 20, 20))
+        return True
+
+    def pass_clicks_through(self):
+        try:
+            self.input_shape_combine_region(cairo.Region())
+        except (TypeError, AttributeError):
+            pass
+
+    def frame(self):
+        now = time.monotonic()
+        start, end, since = self.fade
+        progress = min(1.0, (now - since) / FADE_SECONDS)
+        self.content.set_opacity(start + (end - start) * progress)
+        if self.closing and progress >= 1.0:
+            Gtk.main_quit()
+            return False
+        if self.message_until and now >= self.message_until and not self.closing:
+            self.finish()
+        self.content.step(now - self.last_frame)
+        self.last_frame = now
+        steady = self.message_until is not None
+        self.content.breathe(1.0 if steady else 0.5 + 0.5 * math.cos(2 * math.pi * (now - self.started) / BREATH_SECONDS))
+        return True
+
+    def poll(self):
+        if self.closing or self.message_until:
+            return False
+        st = status()
+        if st is None:
+            self.failures += 1
+            return self.finish() if self.failures >= 8 else True
+        self.failures = 0
+        phase, now = st.get('phase'), time.monotonic()
+        session, last = st.get('session_id'), st.get('last') or {}
+        if phase == 'recording':
+            # Follows the current dictation, including one started right after the last.
+            self.session, self.seen_active, self.busy_since = session, True, None
+            self.content.show_listening(st.get('recording_seconds') or 0)
+            return True
+        if self.session is None:
+            self.session = session
+        if phase in STOPPED:
+            # Over without text: say so briefly rather than "Transcribing".
+            self.content.show_message(STOPPED[phase])
+            self.message_until = now + MESSAGE_SECONDS
+            return False
+        finished = self.seen_active and last.get('session_id') == self.session
+        if phase in ('idle', None) or finished:
+            if self.seen_active or now - self.started > START_GRACE:
+                return self.finish()
+        else:
+            self.seen_active = True
+            self.busy_since = self.busy_since or now
+            if now - self.busy_since > BUSY_LIMIT:
+                return self.finish()
+            self.content.show_busy()
+        return True
+
+    def finish(self):
+        """Fade out, then quit (from frame)."""
+        self.closing = True
+        self.fade = (self.content.get_opacity(), 0.0, time.monotonic())
+        return False
+
+
+def main():
+    lock = open(RUNTIME / 'superwhisper-x11-pill.lock', 'w')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return  # a pill is already showing
+    if not indicator_enabled():
+        return
+    install_css()
+    Pill()
+    Gtk.main()
+
+
+if __name__ == '__main__':
+    main()

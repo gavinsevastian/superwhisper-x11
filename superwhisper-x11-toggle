@@ -1,0 +1,213 @@
+#!/usr/bin/python3
+"""Tap-to-dictate for Superwhisper on X11 desktops (Linux Mint Cinnamon).
+
+Superwhisper's Linux app needs Wayland to bind its own shortcut and to paste
+its text. This script fills those two gaps on X11 using only Superwhisper's
+public command-line commands (status, start, stop). A Cinnamon keyboard
+shortcut runs it: a tap while Superwhisper is recording stops the dictation,
+waits for the text and pastes it into the focused window (xclip + xdotool);
+any other tap asks Superwhisper to start one. When it can't start, or a
+dictation fails, a notification says so instead of the tap doing nothing.
+
+Log: ~/.cache/superwhisper-x11-toggle.log (events only, never the dictated text).
+"""
+import fcntl
+import json
+import os
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+SW = os.environ.get('SUPERWHISPER_CLI') or shutil.which('superwhisper') or str(Path.home() / '.local/bin/superwhisper')
+PILL = Path.home() / '.local/bin/superwhisper-x11-pill'
+STATE = Path(os.environ.get('SUPERWHISPER_X11_STATE') or os.environ.get('XDG_RUNTIME_DIR') or '/tmp')
+LOG = Path(os.environ.get('SUPERWHISPER_X11_LOG') or Path.home() / '.cache/superwhisper-x11-toggle.log')
+DRY_RUN = os.environ.get('SUPERWHISPER_X11_DRY_RUN') == '1'   # tests: log instead of pasting or notifying
+WAIT_SECONDS = 90     # longest wait for the text after the stop tap
+RESTORE_DELAY = 1.0   # seconds before the previous clipboard text is put back
+# Holding the key makes Cinnamon run this script again every 30 ms after half a
+# second (keyboard auto-repeat). A run this soon after the previous one is that
+# repeat, not a new tap, so holding the key down counts as one tap.
+DEBOUNCE = 0.8
+# Terminals paste with Ctrl+Shift+V rather than Ctrl+V.
+TERMINALS = ('terminal', 'konsole', 'tilix', 'terminator', 'xterm', 'urxvt', 'kitty',
+             'alacritty', 'wezterm', 'ghostty', 'foot', 'st-256color', 'warp', 'rio')
+# What to say when Superwhisper won't start, by the phase it reports.
+WHY_NOT = {
+    'models_missing': "Its speech models are missing: check Processing in Superwhisper's settings.",
+    'warming': 'It is still getting ready; try again in a few seconds.',
+}
+
+
+def log(message):
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    with LOG.open('a') as f:
+        f.write(f'{time.strftime("%Y-%m-%d %H:%M:%S")} {message}\n')
+
+
+def notify(message):
+    if DRY_RUN:
+        log(f'DRY notify: {message}')
+        return
+    # If you have a ~/.local/bin/notify-brief (a notify-send wrapper that closes the
+    # notification after a few seconds), it is used; otherwise plain notify-send.
+    brief = Path.home() / '.local/bin/notify-brief'
+    command = [str(brief)] if os.access(brief, os.X_OK) else ['notify-send']
+    subprocess.Popen([*command, '-a', 'Superwhisper', 'Superwhisper', message],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def sw(*args):
+    """Run a Superwhisper command and return its JSON reply, or None."""
+    try:
+        out = subprocess.run([SW, *args], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as error:
+        log(f'superwhisper {" ".join(args)}: {type(error).__name__}: {error}')
+        return None
+    try:
+        return json.loads(out.stdout)
+    except json.JSONDecodeError:
+        # Only the size is logged: the reply can contain what you dictated.
+        log(f'superwhisper {" ".join(args)}: exit {out.returncode}, unexpected output '
+            f'({len(out.stdout)} characters)')
+        return None
+
+
+def show_pill():
+    """The on-screen recording pill; it closes itself once its dictation is over."""
+    if DRY_RUN or not os.access(PILL, os.X_OK):
+        return
+    with open(Path.home() / '.cache/superwhisper-x11-pill.log', 'a') as errors:
+        subprocess.Popen([str(PILL)], stdout=subprocess.DEVNULL, stderr=errors, start_new_session=True)
+
+
+def in_terminal():
+    try:
+        active = subprocess.run(['xprop', '-root', '_NET_ACTIVE_WINDOW'],
+                                capture_output=True, text=True, timeout=5).stdout.split()[-1]
+        wm_class = subprocess.run(['xprop', '-id', active, 'WM_CLASS'],
+                                  capture_output=True, text=True, timeout=5).stdout.lower()
+    except (IndexError, OSError, subprocess.SubprocessError):
+        return False
+    return any(name in wm_class for name in TERMINALS)
+
+
+def paste(text):
+    if DRY_RUN:
+        log(f'DRY paste: {len(text)} characters')
+        return
+    old = subprocess.run(['xclip', '-selection', 'clipboard', '-o'], capture_output=True, timeout=5)
+    # xclip stays in the background to serve the clipboard: its output must not be captured.
+    subprocess.run(['xclip', '-selection', 'clipboard', '-i'], input=text.encode(),
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+    chord = 'ctrl+shift+v' if in_terminal() else 'ctrl+v'
+    subprocess.run(['xdotool', 'key', '--clearmodifiers', chord], timeout=5)
+    log(f'pasted {len(text)} characters with {chord}')
+    if old.returncode == 0 and old.stdout:
+        time.sleep(RESTORE_DELAY)
+        subprocess.run(['xclip', '-selection', 'clipboard', '-i'], input=old.stdout,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+
+
+def repeated_tap():
+    """Whether this run is the key's auto-repeat: within DEBOUNCE of the previous run."""
+    with open(STATE / 'superwhisper-x11-toggle.last-tap', 'a+') as stamp:
+        fcntl.flock(stamp, fcntl.LOCK_EX)
+        stamp.seek(0)
+        try:
+            previous = float(stamp.read())
+        except ValueError:
+            previous = 0.0
+        now = time.monotonic()
+        stamp.truncate(0)
+        stamp.write(repr(now))
+    return 0 <= now - previous < DEBOUNCE
+
+
+def failure_reported(session):
+    try:
+        return (STATE / 'superwhisper-x11-toggle.failed').read_text().strip() == str(session)
+    except OSError:
+        return False
+
+
+def report_failure(session):
+    """Say once that a dictation failed; the next tap then starts a new one."""
+    (STATE / 'superwhisper-x11-toggle.failed').write_text(str(session))
+    log(f'session {session} failed in Superwhisper')
+    notify("That dictation didn't go through. Tap F9 to start a new one.")
+
+
+def start(phase):
+    reply = sw('start') or {}
+    now = reply.get('phase')
+    log(f'start (was {phase}): phase {now}')
+    if now == 'recording':
+        show_pill()
+        return
+    reason = reply.get('error') or WHY_NOT.get(now) or 'Try again in a moment.'
+    notify(f"Superwhisper couldn't start ({now or 'no reply'}). {reason}")
+
+
+def deliver(session):
+    """Wait for this dictation's text and paste it. Runs without the lock, so the
+    next dictation can start while this one is still being transcribed."""
+    deadline = time.monotonic() + WAIT_SECONDS
+    while True:
+        status = sw('status') or {}
+        last = status.get('last') or {}
+        if last.get('session_id') == session:
+            break
+        if status.get('phase') == 'failed' and status.get('session_id') == session:
+            report_failure(session)
+            return
+        if time.monotonic() > deadline:
+            log(f'gave up waiting for session {session}: phase {status.get("phase")}')
+            notify('Superwhisper is taking too long with that dictation. Try again.')
+            return
+        time.sleep(0.2)
+    text = last.get('text') or ''
+    if not text.strip():
+        log(f'no text for session {session}: {last.get("warning")}')
+        notify(last.get('warning') or 'No text came back')
+        return
+    paste(text)
+
+
+def main():
+    if repeated_tap():
+        return
+    # Held only while deciding what this tap does, never while waiting for text.
+    lock = open(STATE / 'superwhisper-x11-toggle.lock', 'w')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        log('tap dropped: another tap was being handled')
+        return
+    try:
+        status = sw('status')
+        if status is None:
+            notify('Superwhisper is not responding')
+            return
+        phase, session = status.get('phase'), status.get('session_id')
+        if phase == 'recording':
+            sw('stop')
+            log(f'stop: session {session}')
+        elif phase == 'failed' and not failure_reported(session):
+            report_failure(session)
+            return
+        else:
+            start(phase)
+            return
+    finally:
+        lock.close()
+    deliver(session)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception as error:  # a keyboard shortcut has nowhere to show a traceback
+        log(f'error: {type(error).__name__}: {error}')  # not repr: it can hold the text
+        notify(f'Dictation failed: {error}')
