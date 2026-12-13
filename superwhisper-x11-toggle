@@ -26,6 +26,7 @@ LOG = Path(os.environ.get('SUPERWHISPER_X11_LOG') or Path.home() / '.cache/super
 DRY_RUN = os.environ.get('SUPERWHISPER_X11_DRY_RUN') == '1'   # tests: log instead of pasting or notifying
 WAIT_SECONDS = 90     # longest wait for the text after the stop tap
 RESTORE_DELAY = 1.0   # seconds before the previous clipboard text is put back
+READY_SECONDS = 15    # longest wait for a Superwhisper that is still waking up
 # Holding the key makes Cinnamon run this script again every 30 ms after half a
 # second (keyboard auto-repeat). A run this soon after the previous one is that
 # repeat, not a new tap, so holding the key down counts as one tap.
@@ -140,8 +141,16 @@ def report_failure(session):
 
 
 def start(phase):
-    reply = sw('start') or {}
-    now = reply.get('phase')
+    # A service that was stopped is woken by our status call and answers "warming"
+    # for a moment, so keep asking. The pill appears once it is really listening.
+    deadline = time.monotonic() + READY_SECONDS
+    while True:
+        reply = sw('start') or {}
+        now = reply.get('phase')
+        warming = now == 'warming' or 'warming' in str(reply.get('error'))
+        if not warming or time.monotonic() > deadline:
+            break
+        time.sleep(0.5)
     log(f'start (was {phase}): phase {now}')
     if now == 'recording':
         show_pill()
